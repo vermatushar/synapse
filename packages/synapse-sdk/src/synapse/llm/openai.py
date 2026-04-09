@@ -1,0 +1,541 @@
+"""OpenAI Chat Completions API provider.
+
+Thin adapter between Synapse's universal types and the OpenAI Chat Completions API.
+Handles bidirectional conversion:
+  - Outbound: Message/ToolDef → OpenAI ChatCompletionMessageParam/tool
+  - Inbound:  OpenAI ChatCompletion → LLMResponse/ToolCall
+
+Works with any OpenAI-compatible API (vLLM, SGLang, Groq, Together, Ollama, etc.)
+by setting base_url.
+
+No business logic, no agent loop awareness. Just shape translation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import openai
+
+from synapse.llm._helpers import (
+    build_call_index,
+    connection_error,
+    parse_tool_json_lossy,
+    parse_tool_json_strict,
+    resolve_tool_message_call,
+    timeout_error,
+)
+from synapse.llm.base import LLMProvider
+from synapse.types import (
+    LLMResponse,
+    ProviderCapabilities,
+    Role,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    UsageStats,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from synapse.types import Message, ToolDef
+
+logger = logging.getLogger(__name__)
+
+# OpenAI-specific kwargs that complete() will forward to the API.
+_SUPPORTED_KWARGS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "stop",
+        "max_tokens",
+        "max_completion_tokens",
+        "model",
+        "frequency_penalty",
+        "presence_penalty",
+        "seed",
+        "tool_choice",
+        "reasoning_effort",
+    }
+)
+
+
+class _ToolCallBuffer:
+    """Accumulator for one streaming tool call, keyed by chunk index.
+
+    Handles any arrival order of name, id, and argument fragments —
+    some OpenAI-compatible backends don't guarantee name-first delivery.
+    """
+
+    __slots__ = ("name", "tool_call_id", "json_parts", "start_emitted")
+
+    def __init__(self) -> None:
+        self.name: str | None = None
+        self.tool_call_id: str | None = None
+        self.json_parts: list[str] = []
+        self.start_emitted: bool = False
+
+
+class OpenAIProvider(LLMProvider):
+    """OpenAI Chat Completions API provider.
+
+    Works with OpenAI and any OpenAI-compatible API (vLLM, SGLang, Groq,
+    Together, Ollama, LM Studio) via base_url.
+
+    Usage:
+        # OpenAI
+        provider = OpenAIProvider(model="gpt-4o")
+
+        # vLLM / SGLang
+        provider = OpenAIProvider(
+            model="meta-llama/Llama-3-70B",
+            base_url="http://localhost:8000/v1",
+        )
+
+        # Groq
+        provider = OpenAIProvider(
+            model="llama-3.3-70b",
+            base_url="https://api.groq.com/openai/v1",
+            api_key="gsk-...",
+        )
+    """
+
+    capabilities = ProviderCapabilities(
+        supports_native_tools=True,
+        supports_tool_call_ids=True,
+        supports_streaming=True,
+        supports_streaming_tool_deltas=True,
+        supports_thinking=False,
+        supports_multimodal=False,
+        supports_system_prompt=True,
+        supports_parallel_tool_calls=True,
+        max_context_tokens=128_000,
+    )
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        max_tokens: int = 16_000,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
+        timeout: float = 120.0,
+        max_retries: int = 3,
+    ) -> None:
+        """Create an OpenAI Chat Completions provider.
+
+        Args:
+            model: Model identifier (e.g. "gpt-4o", "gpt-4o-mini").
+            api_key: API key. Defaults to OPENAI_API_KEY env var.
+            base_url: Override for compatible APIs (vLLM, SGLang, Groq, etc.).
+            max_tokens: Maximum output tokens per call. Override per-call via kwargs.
+            temperature: Sampling temperature. None = model default. For GPT-4o family.
+            reasoning_effort: Reasoning depth ("low", "medium", "high"). For o-series/GPT-5.
+            timeout: HTTP request timeout in seconds.
+            max_retries: Number of automatic retries on transient errors.
+        """
+        self._client = openai.AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=httpx.Timeout(timeout, connect=10.0),
+            max_retries=max_retries,
+        )
+        self._model = model
+        self._max_tokens = max_tokens
+        self._temperature = temperature
+        self._reasoning_effort = reasoning_effort
+        self._timeout = timeout
+
+    @property
+    def model(self) -> str:
+        """The model identifier this provider is configured to use."""
+        return self._model
+
+    def __repr__(self) -> str:
+        base = str(self._client.base_url)
+        if base != "https://api.openai.com/v1/":
+            return f"OpenAIProvider(model={self._model!r}, base_url={base!r})"
+        return f"OpenAIProvider(model={self._model!r})"
+
+    async def close(self) -> None:
+        """Close the underlying HTTP client and release connections."""
+        await self._client.close()
+
+    async def __aenter__(self) -> OpenAIProvider:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    def _build_api_kwargs(
+        self,
+        messages: list[Message],
+        tools: list[ToolDef] | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build OpenAI API kwargs from Synapse messages and caller kwargs.
+
+        Returns (api_kwargs, captured_request) where captured_request is the
+        serializable subset for the evidence layer.
+        """
+        api_messages = self._convert_messages(messages)
+        api_tools = self._convert_tools(tools) if tools else openai.NOT_GIVEN
+
+        # Resolve max_tokens: per-call kwargs override constructor default
+        max_tokens = kwargs.pop(
+            "max_completion_tokens",
+            kwargs.pop("max_tokens", self._max_tokens),
+        )
+
+        api_kwargs: dict[str, Any] = {
+            "model": kwargs.pop("model", self._model),
+            "messages": api_messages,
+            "tools": api_tools,
+            "max_tokens": max_tokens,
+        }
+
+        # Apply constructor defaults for optional params (per-call kwargs override)
+        for attr, key in [
+            (self._temperature, "temperature"),
+            (self._reasoning_effort, "reasoning_effort"),
+        ]:
+            if key in kwargs:
+                api_kwargs[key] = kwargs.pop(key)
+            elif attr is not None:
+                api_kwargs[key] = attr
+
+        # Forward remaining supported kwargs — ignore the rest
+        already_handled = {
+            "model",
+            "max_tokens",
+            "max_completion_tokens",
+            "temperature",
+            "reasoning_effort",
+        }
+        for key in _SUPPORTED_KWARGS - already_handled:
+            if key in kwargs:
+                api_kwargs[key] = kwargs.pop(key)
+
+        captured_request = {k: v for k, v in api_kwargs.items() if v is not openai.NOT_GIVEN}
+        return api_kwargs, captured_request
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolDef] | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        """Send messages to the model and return a normalized response.
+
+        kwargs override constructor defaults (e.g. model, max_tokens, temperature).
+        Only supported kwargs are forwarded; unknown keys are ignored.
+        """
+        api_kwargs, captured_request = self._build_api_kwargs(messages, tools, kwargs)
+
+        try:
+            response = await self._client.chat.completions.create(**api_kwargs)
+        except openai.APITimeoutError:
+            raise timeout_error("OpenAIProvider", self._timeout) from None
+        except openai.APIConnectionError as exc:
+            raise connection_error("OpenAI API", self._model, exc) from exc
+
+        llm_response = self._normalize_response(response)
+
+        # Attach adapter-boundary payloads for evidence layer
+        llm_response.provider_request = captured_request
+        llm_response.provider_response = response.model_dump()
+
+        return llm_response
+
+    async def complete_stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolDef] | None = None,
+        **kwargs: Any,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """Stream LLM response as events, token by token.
+
+        Text deltas are yielded immediately as they arrive.
+        Tool call arguments are buffered by index and flushed as complete
+        TOOL_USE_END events when the terminal finish_reason arrives.
+
+        At stream end, yields a DONE event carrying the full LLMResponse.
+
+        Raises NotImplementedError if the endpoint rejects streaming (common
+        with some OpenAI-compatible backends).
+        """
+        api_kwargs, captured_request = self._build_api_kwargs(messages, tools, kwargs)
+        api_kwargs["stream"] = True
+        api_kwargs["stream_options"] = {"include_usage": True}
+
+        try:
+            stream = await self._client.chat.completions.create(**api_kwargs)
+        except openai.BadRequestError as exc:
+            raise NotImplementedError(
+                f"Streaming request rejected by endpoint at {self._client.base_url}. "
+                f"If this endpoint does not support streaming, use agent.run() instead. "
+                f"Original error: {exc.message}"
+            ) from exc
+        except openai.APITimeoutError:
+            raise timeout_error("OpenAIProvider", self._timeout) from None
+        except openai.APIConnectionError as exc:
+            raise connection_error("OpenAI API", self._model, exc, streaming=True) from exc
+
+        # Accumulators for building the final LLMResponse
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        usage = UsageStats()
+        finish_reason: str | None = None
+
+        # Tool call buffers keyed by chunk index — no ordering assumptions.
+        # Name, id, and arguments may arrive in any order for a given index
+        # (some OpenAI-compatible backends don't guarantee name-first).
+        _tool_buffers: dict[int, _ToolCallBuffer] = {}
+
+        async for chunk in stream:
+            # Usage arrives in the final chunk
+            if chunk.usage:
+                usage = UsageStats(
+                    input_tokens=chunk.usage.prompt_tokens or 0,
+                    output_tokens=chunk.usage.completion_tokens or 0,
+                    total_tokens=chunk.usage.total_tokens or 0,
+                )
+
+            if not chunk.choices:
+                continue
+
+            choice = chunk.choices[0]
+            delta = choice.delta
+
+            # --- Text deltas ---
+            if delta.content:
+                text_parts.append(delta.content)
+                yield StreamEvent(type=StreamEventType.TEXT_DELTA, text=delta.content)
+
+            # --- Tool call deltas ---
+            if delta.tool_calls:
+                for delta_tc in delta.tool_calls:
+                    idx = delta_tc.index
+
+                    # Ensure buffer exists for this index
+                    if idx not in _tool_buffers:
+                        _tool_buffers[idx] = _ToolCallBuffer()
+
+                    buf = _tool_buffers[idx]
+
+                    # Capture id (first occurrence)
+                    if delta_tc.id and buf.tool_call_id is None:
+                        buf.tool_call_id = delta_tc.id
+
+                    if delta_tc.function:
+                        # Capture name (first occurrence)
+                        if delta_tc.function.name and buf.name is None:
+                            buf.name = delta_tc.function.name
+
+                        # Accumulate argument fragments
+                        if delta_tc.function.arguments:
+                            buf.json_parts.append(delta_tc.function.arguments)
+
+                    # Emit TOOL_USE_START once we know the name (deferred
+                    # if args arrived before name for this index).
+                    if buf.name and not buf.start_emitted:
+                        buf.start_emitted = True
+                        yield StreamEvent(
+                            type=StreamEventType.TOOL_USE_START,
+                            tool_name=buf.name,
+                            tool_call_id=buf.tool_call_id,
+                        )
+
+            # --- Flush all buffered tool calls on terminal finish_reason ---
+            if choice.finish_reason is not None:
+                finish_reason = choice.finish_reason
+                if _tool_buffers:
+                    for flush_idx in sorted(_tool_buffers):
+                        buf = _tool_buffers[flush_idx]
+                        raw_json = "".join(buf.json_parts)
+                        params = parse_tool_json_lossy(
+                            raw_json,
+                            provider="openai",
+                            model=self._model,
+                            tool_name=buf.name or "",
+                            call_id=buf.tool_call_id or "",
+                        )
+
+                        # Ensure START was emitted even if name arrived late
+                        if buf.name and not buf.start_emitted:
+                            buf.start_emitted = True
+                            yield StreamEvent(
+                                type=StreamEventType.TOOL_USE_START,
+                                tool_name=buf.name,
+                                tool_call_id=buf.tool_call_id,
+                            )
+
+                        if buf.name is None:
+                            logger.warning(
+                                "Tool call completed with no name — "
+                                "provider=%s model=%s call_id=%s",
+                                "openai",
+                                self._model,
+                                buf.tool_call_id,
+                            )
+
+                        tc = ToolCall(
+                            name=buf.name or "unknown",
+                            params=params,
+                            provider_tool_call_id=buf.tool_call_id,
+                        )
+                        tool_calls.append(tc)
+                        yield StreamEvent(
+                            type=StreamEventType.TOOL_USE_END,
+                            tool_call=tc,
+                            tool_name=tc.name,
+                            tool_call_id=buf.tool_call_id,
+                        )
+                    _tool_buffers.clear()
+
+        # Assemble the final LLMResponse
+        llm_response = LLMResponse(
+            text="".join(text_parts) if text_parts else None,
+            tool_calls=tool_calls if tool_calls else None,
+            raw=None,
+            usage=usage,
+        )
+        llm_response.provider_request = captured_request
+        llm_response.provider_response = {
+            "object": "chat.completion.chunked",
+            "finish_reason": finish_reason,
+            "usage": {
+                "prompt_tokens": usage.input_tokens,
+                "completion_tokens": usage.output_tokens,
+                "total_tokens": usage.total_tokens,
+            },
+        }
+
+        yield StreamEvent(type=StreamEventType.DONE, raw=llm_response)
+
+    # ------------------------------------------------------------------
+    # Outbound conversions: Synapse → OpenAI
+    # ------------------------------------------------------------------
+
+    def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
+        """Convert Synapse messages to OpenAI Chat Completions format.
+
+        Role mapping:
+          - SYSTEM → "system" (or "developer" — both work, "system" is universal)
+          - USER → "user"
+          - ASSISTANT → "assistant", with tool_calls array if present
+          - TOOL → "tool" with tool_call_id correlation
+        """
+        api_messages: list[dict[str, Any]] = []
+        call_index = build_call_index(messages)
+
+        for msg in messages:
+            if msg.role == Role.SYSTEM:
+                api_messages.append({"role": "system", "content": msg.content})
+
+            elif msg.role == Role.USER:
+                api_messages.append({"role": "user", "content": msg.content})
+
+            elif msg.role == Role.ASSISTANT:
+                if msg.tool_calls:
+                    # Assistant with tool calls
+                    api_msg: dict[str, Any] = {"role": "assistant"}
+                    if msg.content:
+                        api_msg["content"] = msg.content
+                    api_msg["tool_calls"] = [
+                        {
+                            "id": tc.provider_tool_call_id or tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.params),
+                            },
+                        }
+                        for tc in msg.tool_calls
+                    ]
+                    api_messages.append(api_msg)
+                else:
+                    api_messages.append({"role": "assistant", "content": msg.content})
+
+            elif msg.role == Role.TOOL:
+                original_call = resolve_tool_message_call(msg, call_index)
+
+                api_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": original_call.provider_tool_call_id or original_call.id,
+                        "content": msg.content,
+                    }
+                )
+
+        return api_messages
+
+    def _convert_tools(self, tools: list[ToolDef]) -> list[dict[str, Any]]:
+        """Convert Synapse ToolDefs to OpenAI function tool format."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": td.name,
+                    "description": td.description,
+                    "parameters": td.parameters,
+                },
+            }
+            for td in tools
+        ]
+
+    # ------------------------------------------------------------------
+    # Inbound conversions: OpenAI → Synapse
+    # ------------------------------------------------------------------
+
+    def _normalize_response(self, response: Any) -> LLMResponse:
+        """Convert OpenAI ChatCompletion to Synapse LLMResponse."""
+        if not response.choices:
+            raise RuntimeError(
+                f"OpenAI returned a ChatCompletion with no choices. Model: {self._model}"
+            )
+        choice = response.choices[0]
+        message = choice.message
+
+        # Extract text
+        text = message.content
+
+        # Extract tool calls
+        tool_calls: list[ToolCall] | None = None
+        if message.tool_calls:
+            tool_calls = []
+            for tc in message.tool_calls:
+                params = parse_tool_json_strict(
+                    tc.function.arguments or "",
+                    tool_name=tc.function.name,
+                    call_id=tc.id,
+                )
+                tool_calls.append(
+                    ToolCall(
+                        name=tc.function.name,
+                        params=params,
+                        provider_tool_call_id=tc.id,
+                    )
+                )
+
+        # Extract usage
+        usage = UsageStats()
+        if response.usage:
+            usage = UsageStats(
+                input_tokens=response.usage.prompt_tokens,
+                output_tokens=response.usage.completion_tokens,
+                total_tokens=response.usage.total_tokens,
+            )
+
+        return LLMResponse(
+            text=text,
+            tool_calls=tool_calls,
+            raw=response,
+            usage=usage,
+        )

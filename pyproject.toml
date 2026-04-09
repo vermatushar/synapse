@@ -1,0 +1,17 @@
+[project]
+name = "synapse-workspace"
+version = "0.1.0"
+description = "Synapse monorepo — agent runtime + monitoring platform"
+requires-python = ">=3.11"
+dependencies = [
+    "synapse-agents[all,dev]",
+]
+
+[tool.uv]
+managed = true
+
+[tool.uv.workspace]
+members = ["packages/synapse-sdk"]
+
+[tool.uv.sources]
+synapse-agents = { workspace = true }

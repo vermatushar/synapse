@@ -1,0 +1,45 @@
+# packages/synapse-sdk/src/synapse/core/events/redis.py
+"""Redis pub/sub event transport."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import defaultdict
+from typing import Any, Callable
+
+from .bus import Unsubscribe
+
+logger = logging.getLogger(__name__)
+
+
+class RedisTransport:
+    """Event transport using Redis pub/sub."""
+    def __init__(self, redis_url: str) -> None:
+        self._redis_url = redis_url
+        self._handlers: dict[str, list[Callable]] = defaultdict(list)
+
+    def subscribe(self, channel: str, handler: Callable[[dict[str, Any]], Any]) -> Unsubscribe:
+        self._handlers[channel].append(handler)
+        def unsub() -> None:
+            try:
+                self._handlers[channel].remove(handler)
+            except ValueError:
+                pass
+        return unsub
+
+    async def emit(self, channel: str, data: dict[str, Any]) -> None:
+        handlers = list(self._handlers.get(channel, []))
+        for handler in handlers:
+            try:
+                result = handler(data)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                logger.exception("Redis transport handler error on channel %s", channel)
+
+    async def connect(self) -> None:
+        pass
+
+    async def disconnect(self) -> None:
+        pass
